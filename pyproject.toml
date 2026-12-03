@@ -39,11 +39,11 @@ dependencies = [
 
 [project.optional-dependencies]
 inference = [
+    "nautilus-sampler>=1.0",   # default sampler (pulls scikit-learn)
     "emcee>=3.1",
-    "dynesty>=2.0",
     "corner>=2.2",
     "matplotlib>=3.5",
-    "h5py>=3.0",        # emcee HDF5 backend (checkpoint / resume)
+    "h5py>=3.0",        # HDF5 checkpoint / resume (Nautilus and emcee)
     "schwimmbad>=0.3",
 ]
 dev = [

@@ -5,8 +5,8 @@ manipulates from the *named parameters* that the forward model consumes.
 
 A :class:`Prior` knows how to evaluate its log-density (for ensemble samplers
 such as emcee) **and** how to map a unit-cube coordinate to a parameter value
-(the inverse-CDF / prior transform required by nested samplers such as dynesty).
-Defining a prior once therefore drives both backends.
+(the inverse-CDF / prior transform required by nested samplers).
+Defining a prior once therefore serves both kinds of sampler.
 
 A :class:`ParameterSet` collects :class:`Parameter` specifications, tracks which
 are free versus fixed, and provides the ``theta`` <-> named-dict mapping, the
@@ -284,7 +284,7 @@ class ParameterSet:
         return lp
 
     def unit_transform(self, u):
-        """Map a unit-cube vector ``u`` to ``theta`` (dynesty prior transform).
+        """Map a unit-cube vector ``u`` to ``theta`` (nested-sampling prior transform).
 
         Parameters
         ----------

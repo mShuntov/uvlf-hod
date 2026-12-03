@@ -32,9 +32,10 @@ class InferenceResult:
         The parameter set sampled; lets :meth:`median_params` reconstruct the
         full named dict (including fixed parameters).
     weights : ndarray, optional
-        Per-sample weights (dynesty). Equal weights assumed if omitted.
+        Per-sample weights (e.g. importance weights). Equal weights assumed if
+        omitted.
     log_evidence, log_evidence_err : float, optional
-        Bayesian log-evidence and its uncertainty (dynesty).
+        Bayesian log-evidence and its uncertainty, if the sampler provides it.
     extras : dict, optional
         Backend-specific diagnostics (e.g. ``autocorr_time``,
         ``acceptance_fraction``, the raw ``sampler``).
@@ -132,7 +133,10 @@ class InferenceResult:
     # Extras keys that are plain arrays/scalars worth persisting (the live
     # ``sampler`` object is intentionally dropped).
     _SAVED_EXTRAS = ("log_prob", "autocorr_time", "acceptance_fraction",
-                     "burnin", "thin", "converged", "n_iterations")
+                     "burnin", "thin", "converged", "n_iterations",
+                     # Nautilus diagnostics
+                     "n_like", "n_eff", "eta", "log_likelihood", "n_bounds",
+                     "wall_time")
 
     def save(self, path):
         """Save the samples and light diagnostics to ``<path>.npz``.

@@ -2,6 +2,12 @@
 
 ## 0.2.0 (unreleased)
 
+### Removed
+
+- `DynestySampler` and the `dynesty` dependency, replaced by
+  `NautilusSampler` (new dependency: `nautilus-sampler`, which pulls
+  scikit-learn).
+
 ### Added
 
 - **`halogal.inference`**: Bayesian fitting of the UVHMR/HOD model to UV
@@ -15,8 +21,12 @@
     full covariance or diagonal errors.
   - `GaussianLikelihood`, which keeps one `halomod` model per redshift bin and
     only updates it while sampling; `check()` validates a setup before a run.
-  - `EmceeSampler` and `DynestySampler` behind one interface. Both take
-    `processes=N` and build the model once per worker.
+  - `NautilusSampler` (the default; `sample()` / `DEFAULT_SAMPLER`) and
+    `EmceeSampler`. Both take `processes=N` and build the model once per
+    worker. Nautilus returns the evidence, has checkpoint/resume
+    (`checkpoint=`), call and wall-time caps, and convergence diagnostics
+    (`converged`, `n_eff`, `eta`). Chosen on a benchmark against emcee
+    (`docs/sampler_benchmark/`).
   - `EmceeSampler.run`: HDF5 checkpoint/resume (`backend=`) and
     autocorrelation-based stopping (`convergence=True`).
   - `InferenceResult`: summaries, weighted quantiles, corner plot, evidence,

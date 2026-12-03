@@ -1,11 +1,10 @@
 """MCMC inference for the ``halogal`` forward model.
 
 This subpackage fits the UVHMR/HOD model to data with gradient-free samplers
-(emcee and dynesty), behind one interface. The user controls **what data** to
+(Nautilus by default, emcee as a cross-check). The user controls **what data** to
 fit (any mix of UVLF, clustering, and number-density datasets), **which
-parameters** are free (per-parameter ``fixed`` flag), **which redshift regime**
-(single fixed-z bin or joint redshift evolution across bins), and **which
-sampler**.
+parameters** are free (per-parameter ``fixed`` flag), and **which redshift
+regime** (single fixed-z bin or joint redshift evolution across bins).
 
 Layers
 ------
@@ -13,7 +12,7 @@ Layers
 ``parametrization`` ``ModelParametrization``: theta -> per-redshift model params.
 ``data``            ``Dataset`` containers (covariance-aware).
 ``likelihood``      ``GaussianLikelihood`` composed from a list of datasets.
-``samplers``        ``EmceeSampler`` and ``DynestySampler``.
+``samplers``        ``NautilusSampler`` (default), ``EmceeSampler``, ``sample``.
 ``results``         ``InferenceResult`` (summary, evidence, corner plot).
 
 Example
@@ -56,7 +55,8 @@ from .parametrization import (
 )
 from .data import Dataset
 from .likelihood import GaussianLikelihood
-from .samplers import EmceeSampler, DynestySampler
+from .samplers import (NautilusSampler, EmceeSampler, sample,
+                       DEFAULT_SAMPLER)
 from .results import InferenceResult
 
 __all__ = [
@@ -73,7 +73,9 @@ __all__ = [
     "evolution_param_names",
     "Dataset",
     "GaussianLikelihood",
+    "NautilusSampler",
     "EmceeSampler",
-    "DynestySampler",
+    "sample",
+    "DEFAULT_SAMPLER",
     "InferenceResult",
 ]

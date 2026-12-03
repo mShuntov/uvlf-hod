@@ -73,8 +73,8 @@ from .inference import (
     ModelParametrization,
     Dataset,
     GaussianLikelihood,
+    NautilusSampler,
     EmceeSampler,
-    DynestySampler,
     InferenceResult,
 )
 
@@ -129,8 +129,8 @@ __all__ = [
     'ModelParametrization',
     'Dataset',
     'GaussianLikelihood',
+    'NautilusSampler',
     'EmceeSampler',
-    'DynestySampler',
     'InferenceResult',
 ]
 

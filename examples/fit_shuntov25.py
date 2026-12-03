@@ -1,23 +1,29 @@
 #!/usr/bin/env python
 """Production fit of the Shuntov+2025b joint clustering + UVLF likelihood.
 
-This is the robust path for a real, long MCMC chain -- run it as a script (NOT
-in a notebook), so multiprocessing works cleanly under the ``if __name__ ==
-'__main__'`` guard:
+This is the robust path for a real, long run -- run it as a script (NOT in a
+notebook), so multiprocessing works cleanly under the ``if __name__ ==
+'__main__'`` guard. The default sampler is Nautilus (nested sampling; returns
+the evidence and stops on its own criterion):
 
     python examples/fit_shuntov25.py --mode fixed_z --bin ha-z5.4 \
-        --nwalkers 64 --nsteps 4000 --processes 8 --out chain_z5.4.npz
+        --processes 8 --out fit_z5.4.npz
 
     python examples/fit_shuntov25.py --mode evolution \
-        --nwalkers 64 --nsteps 6000 --processes 16 --out chain_evolution.npz
+        --processes 16 --out fit_evolution.npz
 
-Each clustering likelihood call is ~0.5-1 s, so parallelise across cores.
-``EmceeSampler.run(processes=N)`` builds the (expensive) halomod model once per
-worker, so the speed-up is actually realised.
+    # emcee instead (cross-check):
+    python examples/fit_shuntov25.py --sampler emcee --nwalkers 64 \
+        --nsteps 4000 --processes 8 --out chain_z5.4.npz
 
-The chain is checkpointed to ``<out>.h5`` every step: re-running the same
-command resumes it (delete the file to start afresh). Add ``--converge`` to
-stop on the autocorrelation-time criterion instead of after ``--nsteps``.
+Each clustering likelihood call is ~0.5-1 s, so parallelise across cores. Both
+samplers build the (expensive) halomod model once per worker with
+``processes=N``, so the speed-up is actually realised.
+
+The run is checkpointed to ``<out>.h5``: re-running the same command resumes
+it (delete the file to start afresh). Nautilus caps: ``--n-like-max`` and
+``--timeout``. emcee: add ``--converge`` to stop on the autocorrelation-time
+criterion instead of after ``--nsteps``.
 
 Caveats of this example relative to the published analysis
 ----------------------------------------------------------
@@ -45,6 +51,7 @@ sys.path.insert(0, str(REPO / "examples"))
 from halogal.inference import (  # noqa: E402
     Parameter, ParameterSet, Uniform, Normal,
     ModelParametrization, Dataset, GaussianLikelihood, EmceeSampler,
+    NautilusSampler,
 )
 from halogal.config import DEFAULT_REDSHIFT_EVOLUTION  # noqa: E402
 from bouwens21_data import bouwens21  # noqa: E402
@@ -122,6 +129,16 @@ def main():
     ap.add_argument("--mode", choices=["fixed_z", "evolution"], default="fixed_z")
     ap.add_argument("--bin", default="ha-z5.4", choices=list(BINS),
                     help="redshift bin for fixed_z mode")
+    ap.add_argument("--sampler", choices=["nautilus", "emcee"],
+                    default="nautilus")
+    ap.add_argument("--n-live", type=int, default=1000,
+                    help="Nautilus live points")
+    ap.add_argument("--n-eff", type=float, default=10000,
+                    help="Nautilus target effective sample size")
+    ap.add_argument("--n-like-max", type=float, default=float("inf"),
+                    help="Nautilus cap on likelihood calls")
+    ap.add_argument("--timeout", type=float, default=float("inf"),
+                    help="Nautilus wall-clock cap [s]")
     ap.add_argument("--nwalkers", type=int, default=64)
     ap.add_argument("--nsteps", type=int, default=4000)
     ap.add_argument("--processes", type=int, default=8)
@@ -147,17 +164,31 @@ def main():
     # Fail fast if the setup is broken before launching a long chain.
     print("Likelihood sanity check:", like.check())
 
-    print(f"Running emcee: mode={args.mode} nwalkers={args.nwalkers} "
-          f"nsteps={args.nsteps} processes={args.processes}")
     checkpoint = str(Path(args.out).with_suffix(".h5"))
-    result = EmceeSampler(params, like).run(
-        nwalkers=args.nwalkers, nsteps=args.nsteps,
-        processes=args.processes, seed=args.seed, progress=True,
-        backend=checkpoint, convergence=args.converge)
-
-    print(result)
-    print("acceptance fraction:", result.extras["acceptance_fraction"],
-          "| autocorrelation time:", result.extras["autocorr_time"])
+    if args.sampler == "nautilus":
+        print(f"Running Nautilus: mode={args.mode} n_live={args.n_live} "
+              f"n_eff={args.n_eff:g} processes={args.processes}")
+        result = NautilusSampler(params, like).run(
+            n_live=args.n_live, n_eff=args.n_eff,
+            n_like_max=args.n_like_max, timeout=args.timeout,
+            processes=args.processes, seed=args.seed, verbose=True,
+            checkpoint=checkpoint)
+        ex = result.extras
+        print(result)
+        print(f"converged: {ex['converged']} | likelihood calls: "
+              f"{ex['n_like']} | N_eff: {ex['n_eff']:.0f} | efficiency "
+              f"eta: {ex['eta']:.3f} | log Z: {result.log_evidence:.2f} | "
+              f"wall: {ex['wall_time'] / 60:.1f} min")
+    else:
+        print(f"Running emcee: mode={args.mode} nwalkers={args.nwalkers} "
+              f"nsteps={args.nsteps} processes={args.processes}")
+        result = EmceeSampler(params, like).run(
+            nwalkers=args.nwalkers, nsteps=args.nsteps,
+            processes=args.processes, seed=args.seed, progress=True,
+            backend=checkpoint, convergence=args.converge)
+        print(result)
+        print("acceptance fraction:", result.extras["acceptance_fraction"],
+              "| autocorrelation time:", result.extras["autocorr_time"])
     best = result.median_params()
     print(f"chi2 at posterior median: {like.chi2(best):.1f} "
           f"for {like.ndata} data points")

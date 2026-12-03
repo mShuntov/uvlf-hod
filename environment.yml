@@ -37,8 +37,8 @@ dependencies:
   - scipy
   - astropy
   - camb
+  - nautilus-sampler   # default sampler (pulls scikit-learn)
   - emcee
-  - dynesty
   - corner
   - schwimmbad
   - numba        # halomod JIT-compiles its halo-exclusion models with numba;

@@ -20,7 +20,9 @@ from halogal.inference import (
     Dataset,
     GaussianLikelihood,
     EmceeSampler,
-    DynestySampler,
+    NautilusSampler,
+    sample,
+    DEFAULT_SAMPLER,
 )
 from halogal.inference.parametrization import MODEL_PARAM_NAMES
 
@@ -345,24 +347,6 @@ class TestSamplers:
         assert res.samples.shape[1] == 2
         assert np.all(np.isfinite(res.extras["log_prob"]))
 
-    @pytest.mark.slow
-    def test_dynesty_uvlf_recovery_and_evidence(self):
-        MUV, phi, sigma, truth = _make_uvlf_data(seed=0)
-        params = ParameterSet([
-            Parameter("eps0", Uniform(0.05, 0.4)),
-            Parameter("logMc", Uniform(11.0, 12.3)),
-        ])
-        like = GaussianLikelihood(
-            [Dataset.uvlf(z=5.4, MUV=MUV, phi=phi, sigma=sigma)],
-            ModelParametrization("fixed_z", params), catch_errors=False,
-            hmf_points=256)
-        res = DynestySampler(params, like).run(
-            nlive=100, dlogz=0.1, print_progress=False, seed=2)
-        s = res.summary()
-        assert np.isfinite(res.log_evidence)
-        assert abs(s["eps0"]["median"] - 0.19) < 0.06
-        assert abs(s["logMc"]["median"] - 11.64) < 0.25
-
 
 # --------------------------------------------------------------------------
 # Live clustering forward model (slow; skips on env incompatibility)
@@ -590,41 +574,88 @@ class TestValidation:
         with pytest.raises(Exception):
             EmceeSampler(params, like).run(
                 nwalkers=8, nsteps=2, processes=2, progress=False)
+        params2 = ParameterSet([Parameter("eps0", Uniform(0.05, 0.4)),
+                                Parameter("logMc", Uniform(11.0, 12.3))])
+        like2 = GaussianLikelihood([clu],
+                                   ModelParametrization("fixed_z", params2))
         with pytest.raises(Exception):
-            DynestySampler(params, like).run(
-                nlive=20, processes=2, print_progress=False)
-
-    def test_dynesty_processes_and_pool_are_mutually_exclusive(self):
-        MUV, phi, sigma, _ = _make_uvlf_data()
-        params = ParameterSet([Parameter("eps0", Uniform(0.05, 0.4))])
-        like = GaussianLikelihood(
-            [Dataset.uvlf(z=5.4, MUV=MUV, phi=phi, sigma=sigma)],
-            ModelParametrization("fixed_z", params), hmf_points=256)
-        with pytest.raises(ValueError):
-            DynestySampler(params, like).run(processes=2, pool=object())
+            NautilusSampler(params2, like2).run(n_live=50, processes=2)
 
 
-class TestSamplerAgreement:
+# --------------------------------------------------------------------------
+# Nautilus backend (the default)
+# --------------------------------------------------------------------------
+def _uvlf_problem(seed):
+    MUV, phi, sigma, truth = _make_uvlf_data(seed=seed)
+    params = ParameterSet([
+        Parameter("eps0", Uniform(0.05, 0.4)),
+        Parameter("logMc", Uniform(11.0, 12.3)),
+    ])
+    like = GaussianLikelihood(
+        [Dataset.uvlf(z=5.4, MUV=MUV, phi=phi, sigma=sigma)],
+        ModelParametrization("fixed_z", params), catch_errors=False,
+        hmf_points=256)
+    return params, like
+
+
+class TestNautilus:
+    def test_default_backend_is_nautilus(self):
+        assert DEFAULT_SAMPLER == "nautilus"
+
+    def test_input_validation(self):
+        params, like = _uvlf_problem(0)
+        one = ParameterSet([Parameter("eps0", Uniform(0.05, 0.4))])
+        like1 = GaussianLikelihood(
+            like.datasets, ModelParametrization("fixed_z", one))
+        with pytest.raises(ValueError, match="at least 2"):
+            NautilusSampler(one, like1).run()
+        with pytest.raises(ValueError, match="Unknown sampler"):
+            sample(params, like, sampler="dynesty")
+        with pytest.raises(ValueError, match=".h5"):
+            NautilusSampler(params, like).run(checkpoint="run.txt")
+        with pytest.raises(ValueError, match="not both"):
+            NautilusSampler(params, like).run(processes=2, pool=object())
+
     @pytest.mark.slow
-    def test_dynesty_processes_matches_emcee(self):
-        # Same problem through both backends (dynesty in parallel): the
-        # posteriors must agree to well within their widths.
-        MUV, phi, sigma, _ = _make_uvlf_data(seed=4)
-        params = ParameterSet([
-            Parameter("eps0", Uniform(0.05, 0.4)),
-            Parameter("logMc", Uniform(11.0, 12.3)),
-        ])
-        like = GaussianLikelihood(
-            [Dataset.uvlf(z=5.4, MUV=MUV, phi=phi, sigma=sigma)],
-            ModelParametrization("fixed_z", params), catch_errors=False,
-            hmf_points=256)
+    def test_recovery_evidence_and_diagnostics_parallel(self):
+        params, like = _uvlf_problem(1)
+        res = sample(params, like, n_live=200, n_eff=1000, processes=2,
+                     seed=1)
+        assert res.backend == "nautilus"
+        s = res.summary()
+        assert abs(s["eps0"]["median"] - 0.19) < 0.06
+        assert abs(s["logMc"]["median"] - 11.64) < 0.25
+        ex = res.extras
+        assert ex["converged"] and ex["n_eff"] >= 1000
+        assert 0 < ex["eta"] <= 1
+        assert np.isfinite(res.log_evidence)
+        assert res.weights.shape == (len(res.samples),)
+        assert np.all(np.isfinite(ex["log_likelihood"]))
+
+    @pytest.mark.slow
+    def test_checkpoint_resume_and_call_cap(self, tmp_path):
+        params, like = _uvlf_problem(2)
+        ck = tmp_path / "run.h5"
+        first = NautilusSampler(params, like).run(
+            n_live=200, n_eff=1000, seed=2, checkpoint=ck, n_like_max=600)
+        assert not first.extras["converged"]       # stopped by the cap
+        assert first.extras["n_like"] <= 700
+        second = NautilusSampler(params, like).run(
+            n_live=200, n_eff=1000, seed=2, checkpoint=ck)
+        assert second.extras["converged"]
+        assert second.extras["n_like"] > first.extras["n_like"]
+
+    @pytest.mark.slow
+    def test_matches_emcee(self):
+        # Same problem through both backends: the posteriors must agree to
+        # well within their widths.
+        params, like = _uvlf_problem(4)
         em = EmceeSampler(params, like).run(
             nwalkers=20, nsteps=250, progress=False, seed=4).summary()
-        dy = DynestySampler(params, like).run(
-            nlive=100, dlogz=0.1, processes=2, print_progress=False,
-            seed=4).summary()
+        ns = NautilusSampler(params, like).run(
+            n_live=200, n_eff=2000, processes=2, seed=4).summary()
         for name in ("eps0", "logMc"):
             width = 0.5 * (em[name]["upper"] + em[name]["lower"])
-            assert abs(em[name]["median"] - dy[name]["median"]) < width
-            ratio = (dy[name]["upper"] + dy[name]["lower"]) / (2 * width)
+            assert abs(em[name]["median"] - ns[name]["median"]) < width
+            ratio = (ns[name]["upper"] + ns[name]["lower"]) / (2 * width)
             assert 0.5 < ratio < 2.0

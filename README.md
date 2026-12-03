@@ -14,7 +14,7 @@ A Python package for modeling UV luminosity functions and galaxy clustering usin
 - **Galaxy Bias**: Calculate galaxy clustering bias
 - **Correlation Functions**: Angular, real-space, and projected 2PCFs via halomod
 - **Efficient Parameter Updates**: All observables accept inline `**params` for fast MCMC loops
-- **Bayesian Inference**: `halogal.inference` fits the model to UVLF, clustering and number-density data with `emcee` or `dynesty` behind one interface
+- **Bayesian Inference**: `halogal.inference` fits the model to UVLF, clustering and number-density data with `Nautilus` (nested sampling, the default; returns the evidence) or `emcee`
 - **Dust Attenuation**: Self-consistent treatment following Bouwens+2013-14
 - **Fitted Parameters**: Defaults from Shuntov+2025
 - **Redshift Evolution**: Built-in parameter evolution with redshift
@@ -38,7 +38,7 @@ pip install -e .
 To fit data you also need the samplers:
 
 ```bash
-pip install "halogal[inference]"     # emcee, dynesty, corner, h5py, schwimmbad
+pip install "halogal[inference]"     # nautilus-sampler, emcee, corner, h5py, schwimmbad
 ```
 
 The compiled dependencies (notably `camb`, pulled in by `halomod`) install most
@@ -150,7 +150,7 @@ for eps0, sigma_UV in mcmc_samples:
 ```python
 from halogal.inference import (
     Dataset, GaussianLikelihood, ParameterSet, Parameter,
-    Uniform, ModelParametrization, EmceeSampler,
+    Uniform, ModelParametrization, NautilusSampler,
 )
 
 # What to fit: any mix of UVLF, clustering and number-density datasets
@@ -172,17 +172,16 @@ params = ParameterSet([
 like = GaussianLikelihood(data, ModelParametrization("fixed_z", params))
 like.check()   # evaluate once with all errors surfaced
 
-result = EmceeSampler(params, like).run(
-    nwalkers=32, processes=8, backend="chain.h5",
-    convergence=True, max_steps=20000)
-print(result)
+result = NautilusSampler(params, like).run(   # or: sample(params, like)
+    processes=8, checkpoint="run.h5")          # resumes if run.h5 exists
+print(result, result.log_evidence, result.extras["converged"])
 result.corner_plot()
 result.save("fit_z5.4")
 ```
 
 Use `ModelParametrization("evolution", params)` with datasets at several
-redshifts to fit the linear redshift evolution instead, and `DynestySampler`
-for the Bayesian evidence. See `docs/inference.md`,
+redshifts to fit the linear redshift evolution instead, and `EmceeSampler` for an
+MCMC cross-check. See `docs/inference.md`,
 `examples/inference_tutorial.ipynb` and `examples/fit_shuntov25.py`.
 
 ### Redshift Evolution
@@ -250,7 +249,7 @@ halogal/
 │   ├── parametrization.py  # fixed-z / evolution parameter mapping
 │   ├── data.py             # Dataset (UVLF, clustering, number density)
 │   ├── likelihood.py       # GaussianLikelihood
-│   ├── samplers.py         # EmceeSampler, DynestySampler
+│   ├── samplers.py         # NautilusSampler (default), EmceeSampler
 │   └── results.py          # InferenceResult
 └── models/
     └── parametrization.py  # Redshift parametrizations

@@ -1,4 +1,4 @@
-# `halogal.inference`: MCMC fitting of the UVHMR/HOD model
+# `halogal.inference`: Bayesian fitting of the UVHMR/HOD model
 
 This document explains how the `halogal.inference` subpackage is built and how
 the pieces fit together. The audience is the package author, so it assumes
@@ -18,9 +18,13 @@ parameters.
 The forward model is **not differentiable**: a single prediction runs NumPy
 integrations, `scipy.special.erf` for the magnitude scatter, `colossus` for the
 halo mass function, and `halomod` for the correlation function. There are no
-gradients to exploit, so the inference uses **gradient-free samplers**: `emcee`
-(affine-invariant ensemble MCMC) and `dynesty` (static nested sampling). Both
-are exposed behind one interface.
+gradients to exploit, so the inference uses **gradient-free samplers**:
+**Nautilus** (importance nested sampling with neural-network bounds; Lange
+2023), the default, and `emcee` (affine-invariant ensemble MCMC) as a
+cross-check. `sample(params, like)` runs the default (`DEFAULT_SAMPLER`).
+Nautilus was chosen on a benchmark (`docs/sampler_benchmark/`): it converged on
+every test problem in fewer likelihood calls, while emcee at the same budget
+had not found the best-fit region of the 20-parameter UVLF+SMF evolution fit.
 
 The central design idea is to **decouple the flat sampling vector `theta`** that
 a sampler manipulates **from the named parameters the model consumes**. A
@@ -46,7 +50,7 @@ Cholesky factor of each covariance is computed at `Dataset` construction; the
         v
   ParameterSet              parameters.py
    - log_prior(theta)        -> drives emcee
-   - unit_transform(u)       -> drives dynesty
+   - unit_transform(u)       -> drives Nautilus (prior transform)
    - to_dict(theta)          -> named-parameter dict
         |
         v
@@ -85,8 +89,9 @@ Each layer has one responsibility:
 - **`likelihood.py`** — `GaussianLikelihood`. Composes datasets into one total
   likelihood, holds the per-bin `Observables`, and handles the
   initialise/update caching for clustering.
-- **`samplers.py`** — `EmceeSampler` and `DynestySampler`. Thin wiring that
-  hands the right callables to each backend.
+- **`samplers.py`** — `NautilusSampler` (default), `EmceeSampler`, and
+  `sample()`. Thin wiring that hands the prior transform + log-likelihood to
+  Nautilus, or the log-posterior to emcee.
 - **`results.py`** — `InferenceResult`. A unified container for posterior
   samples (weighted or not) plus summaries, evidence, and a corner plot.
 
@@ -242,11 +247,12 @@ enforces this.
 
 ## 5. Priors drive both samplers
 
-A `Prior` defines its behaviour for *both* backends, so it is specified once:
+A `Prior` defines both a density and a prior transform, so it is specified once:
 
 - `logpdf(x)` — natural log prior density; feeds the emcee posterior.
 - `unit_transform(u)` — inverse CDF mapping a unit-cube coordinate to a value;
-  serves as the dynesty prior transform.
+  the prior transform Nautilus samples through (priors are applied exactly,
+  not added to the likelihood).
 - `ref()` — a central value for walker initialisation.
 - `sample(rng, size)` — random draws.
 
@@ -264,14 +270,13 @@ def log_prior(self, theta):          # emcee
             return -np.inf
     return lp
 
-def unit_transform(self, u):         # dynesty
+def unit_transform(self, u):         # Nautilus
     return np.array([p.prior.unit_transform(ui)
                      for p, ui in zip(self.free, u)])
 ```
 
-In `samplers.py`, `_BaseSampler` wires these in: `_log_prob` (emcee) adds
-`log_prior` to the likelihood and rejects out-of-support points early, while
-`_prior_transform` (dynesty) is just `ParameterSet.unit_transform`.
+In `samplers.py`, `_BaseSampler._log_prob` (emcee) adds `log_prior` to the
+likelihood and rejects out-of-support points early.
 
 `ParameterSet.initial(nwalkers)` seeds emcee with a small Gaussian ball around
 each parameter's `initial_center()` (its `value` if given, else the prior
@@ -303,9 +308,6 @@ When a worker first evaluates the likelihood, `_ensure_setup()` sees
 clustering model) in that process. `_ensure_setup` is idempotent, so this
 happens once per worker.
 
-`DynestySampler.run` additionally infers `queue_size` from the pool
-(`pool._processes` or `pool.size`) when not given explicitly.
-
 ### Use `processes=N`, not a bare `pool=`
 
 A naive pool re-pickles the bound method -- and with it the likelihood -- on
@@ -315,13 +317,13 @@ parallel speed-up. Both samplers therefore take `processes=N`, which ships the
 likelihood to each worker exactly once:
 
 ```python
+NautilusSampler(params, like).run(processes=8)
 EmceeSampler(params, like).run(nwalkers=64, nsteps=4000, processes=8)
-DynestySampler(params, like).run(nlive=500, processes=8)
 ```
 
-- `EmceeSampler` uses a `multiprocessing.Pool` initializer that stores the
-  likelihood in a worker-global and a module-level log-posterior.
-- `DynestySampler` uses `dynesty.pool.Pool`, which does the same.
+Both use a `multiprocessing.Pool` initializer that stores the likelihood in a
+worker-global, plus a module-level log-likelihood (Nautilus) or log-posterior
+(emcee). Nautilus also uses the pool to train its networks.
 
 Before any worker is started the likelihood is built once **in the parent
 process**. This matters for robustness, not speed: an exception raised inside a
@@ -337,6 +339,45 @@ instance the redshift distribution `p1` -- must be picklable: use a frozen
 ---
 
 ## 7. Long runs: checkpointing, convergence, saving
+
+### Nautilus (default)
+
+```python
+result = NautilusSampler(params, like).run(
+    n_live=1000,              # 2000 (default) for >~10 parameters
+    processes=16,
+    checkpoint="run.h5",      # sampler state after every batch; re-run resumes
+    n_eff=10000,              # stop once the effective sample size is reached
+    n_like_max=200_000, timeout=6 * 3600,   # optional hard caps
+)
+ex = result.extras
+ex["converged"], ex["n_like"], ex["n_eff"], ex["eta"], result.log_evidence
+```
+
+Nautilus has two phases. In **exploration** it builds nested bounds (ellipsoids
+plus neural-network emulators of the likelihood) until the live set holds less
+than `f_live` (default 1 %) of the evidence. In **sampling** it draws from the
+shells until the importance-weighted effective sample size reaches `n_eff`.
+`discard_exploration=True` (the default here) then drops the exploration points,
+which is required for an unbiased posterior and evidence. The diagnostics:
+
+- `converged` -- False if `n_like_max` or `timeout` stopped the run first; then
+  the posterior and log Z are provisional (re-run with the checkpoint to finish).
+- `n_eff` -- effective sample size of the weighted posterior (Kish).
+- `eta` -- asymptotic sampling efficiency, `n_eff / n_like`. Low values (<~1 %)
+  flag a hard posterior (strong degeneracies, multimodality, narrow ridges).
+- `n_like`, `n_bounds`, `wall_time`, and `log_likelihood` per sample (its max
+  is the best fit found).
+- `result.log_evidence` -- log Z. Nautilus reports no formal error; its scatter
+  between seeds is the honest uncertainty (two seeds of the 7-parameter
+  benchmark agreed to 0.003).
+- `result.extras["sampler"]` is the live `nautilus.Sampler`:
+  `posterior(equal_weight=True)`, `shell_bound_occupation()`, `f_live`,
+  `print_status()`.
+
+Nautilus needs at least two free parameters.
+
+### emcee
 
 `EmceeSampler.run` supports crash-safe, resumable chains and an automatic
 stopping rule:
@@ -408,7 +449,7 @@ A fixed-redshift fit combining a UVLF and a clustering measurement at z = 6:
 import numpy as np
 from halogal.inference import (
     Dataset, GaussianLikelihood, ParameterSet, Parameter,
-    Uniform, Normal, ModelParametrization, EmceeSampler,
+    Uniform, Normal, ModelParametrization, NautilusSampler,
 )
 
 # 1. Data: any mix of observables at this redshift.
@@ -436,7 +477,7 @@ like = GaussianLikelihood(data, ModelParametrization("fixed_z", params))
 
 # 4. Check the setup, sample, then read the posterior.
 like.check()                     # raises on a real error; {label: lnL}
-result = EmceeSampler(params, like).run(nwalkers=64, nsteps=5000, processes=8)
+result = NautilusSampler(params, like).run(processes=8)   # or sample(...)
 print(result.summary())          # {name: {median, lower, upper, q16, q50, q84}}
 
 # Overlay the best-fit model on the data:
@@ -446,10 +487,8 @@ predictions = like.predict_all(best)
 
 For an evolution fit, supply `Parameter`s named after the evolution coefficients
 (`"d_eps0_dz"`, `"C_eps0"`, ...), use `ModelParametrization("evolution", params)`,
-and include datasets at several redshifts. To get the Bayesian evidence for
-model comparison, swap in `DynestySampler(params, like).run(nlive=500)`; the
-returned `InferenceResult` carries `log_evidence`, `log_evidence_err`, and
-importance `weights` (which `summary` and `corner_plot` use automatically).
+and include datasets at several redshifts. `result.log_evidence` compares
+competing models fitted to the same data (a Bayes factor).
 
 ---
 

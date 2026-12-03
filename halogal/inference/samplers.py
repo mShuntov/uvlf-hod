@@ -1,10 +1,16 @@
-"""Sampler backends: emcee (ensemble MCMC) and dynesty (nested sampling).
+"""Sampler backends: Nautilus (default) and emcee.
 
-Both consume the same :class:`~halogal.inference.parameters.ParameterSet` and
-:class:`~halogal.inference.likelihood.GaussianLikelihood` and return a common
-:class:`~halogal.inference.results.InferenceResult`. The prior drives both: its
-log-density feeds emcee's posterior, while its unit-cube transform serves as
-dynesty's prior transform.
+- :class:`NautilusSampler` -- importance nested sampling with neural-network
+  bounds (Lange 2023). The default: it converges on every benchmark problem in
+  fewer likelihood calls than emcee and returns the evidence ``log Z``.
+- :class:`EmceeSampler` -- affine-invariant ensemble MCMC; kept as a
+  cross-check and for users who want MCMC chains.
+
+Both consume a :class:`~halogal.inference.parameters.ParameterSet` and a
+:class:`~halogal.inference.likelihood.GaussianLikelihood` and return an
+:class:`~halogal.inference.results.InferenceResult`. The prior's log-density
+feeds emcee's posterior; its unit-cube transform is Nautilus's prior.
+:func:`sample` runs the default backend.
 
 All callables passed to the samplers are bound methods (not closures) so that
 they remain picklable when a ``pool`` is supplied for parallel evaluation.
@@ -14,7 +20,7 @@ import numpy as np
 
 from .results import InferenceResult
 
-__all__ = ["EmceeSampler", "DynestySampler"]
+__all__ = ["NautilusSampler", "EmceeSampler", "sample", "DEFAULT_SAMPLER"]
 
 
 # --- Worker-global state for pool-based parallel emcee --------------------
@@ -33,6 +39,13 @@ def _init_pool_worker(parameter_set, likelihood):
     _WORKER_STATE["parameter_set"] = parameter_set
     _WORKER_STATE["likelihood"] = likelihood
     likelihood._ensure_setup()  # build the halomod model once in this process
+
+
+def _pool_worker_log_like(theta):
+    """Module-level log-likelihood (no prior term) for nested sampling."""
+    ps = _WORKER_STATE["parameter_set"]
+    like = _WORKER_STATE["likelihood"]
+    return like.log_likelihood(ps.to_dict(theta))
 
 
 def _pool_worker_log_prob(theta):
@@ -64,10 +77,6 @@ class _BaseSampler:
         if not np.isfinite(lp):
             return -np.inf
         return lp + self._log_likelihood(theta)
-
-    def _prior_transform(self, u):
-        """Unit-cube -> parameter transform (for dynesty)."""
-        return self.parameter_set.unit_transform(u)
 
 
 class EmceeSampler(_BaseSampler):
@@ -304,113 +313,181 @@ class EmceeSampler(_BaseSampler):
         return False
 
 
-class DynestySampler(_BaseSampler):
-    """Static nested sampler (``dynesty``).
+class NautilusSampler(_BaseSampler):
+    """Importance nested sampler (``nautilus``; Lange 2023, MNRAS 525, 3181).
 
-    Also gradient-free; robust to multimodality and -- unlike emcee -- returns
-    the Bayesian evidence ``log Z`` for model comparison.
+    The default backend. Nautilus samples the prior through the
+    :meth:`ParameterSet.unit_transform` (so priors are applied exactly, not
+    added to the likelihood), learns the likelihood iso-contours with small
+    neural networks, and uses every likelihood call through importance
+    weights. It returns a weighted posterior **and** the Bayesian evidence.
+    Points where the likelihood is ``-inf`` (unphysical parameters) are
+    handled natively.
+
+    Nautilus needs at least two free parameters.
     """
 
-    def run(self, nlive=500, processes=None, pool=None, queue_size=None,
-            dlogz=0.01, maxiter=None, maxcall=None, print_progress=True,
-            seed=None, **kwargs):
-        """Run nested sampling to a stopping criterion.
+    def run(self, n_live=2000, processes=None, pool=None, f_live=0.01,
+            n_eff=10000, n_like_max=np.inf, timeout=np.inf,
+            discard_exploration=True, checkpoint=None, resume=True,
+            seed=None, verbose=False, **kwargs):
+        """Run the sampler until its stopping criterion (or a cap) is met.
 
         Parameters
         ----------
-        nlive : int, optional
-            Number of live points. Default 500.
+        n_live : int, optional
+            Live points per bound. Default 2000 (the Nautilus default; 1000
+            is adequate for <~10 parameters and halves the exploration cost).
         processes : int, optional
-            If given (>1), run in parallel across this many local processes
-            using ``dynesty.pool.Pool``, which ships the likelihood to each
-            worker **once**; the expensive halomod model is then built once
-            per worker rather than on every evaluation. Mutually exclusive
-            with ``pool``.
+            If given (>1), evaluate the likelihood (and train the networks)
+            across this many local processes. The likelihood is built **once
+            per worker** via a pool initializer. Mutually exclusive with
+            ``pool``.
         pool : object, optional
-            An explicit pool (``multiprocessing`` or ``schwimmbad``). When
-            given, ``queue_size`` should match the number of workers; it is
-            inferred from ``pool._processes`` when possible. With an external
-            pool the likelihood is re-sent and rebuilt per evaluation, so
-            prefer ``processes`` on a single machine.
-        queue_size : int, optional
-            Number of parallel likelihood evaluations.
-        dlogz : float, optional
-            Target evidence tolerance for stopping. Default 0.01.
-        maxiter, maxcall : int, optional
-            Optional hard caps on iterations / likelihood calls.
-        print_progress : bool, optional
-            Print the live progress summary.
+            An explicit pool (``multiprocessing.Pool`` or a
+            ``dask.distributed`` client). With an external pool the
+            likelihood is re-sent and rebuilt per evaluation, so prefer
+            ``processes`` on a single machine.
+        f_live : float, optional
+            Exploration stops when the live set holds less than this fraction
+            of the evidence. Default 0.01.
+        n_eff : float, optional
+            Sampling continues until the effective sample size reaches this.
+            Default 10000.
+        n_like_max : int, optional
+            Hard cap on the total number of likelihood calls (including any
+            resumed run). Default: no cap.
+        timeout : float, optional
+            Wall-clock cap in seconds for this call. Default: no cap.
+        discard_exploration : bool, optional
+            Drop the exploration-phase points from the posterior and evidence.
+            Default True: required for an unbiased estimate.
+        checkpoint : str or path, optional
+            HDF5 file (``.h5`` / ``.hdf5``) the sampler state is written to
+            after every batch. Needs ``h5py``.
+        resume : bool, optional
+            If True (default) and ``checkpoint`` exists, continue that run.
         seed : int, optional
-            Random seed.
+            Random seed; with a seed the run is reproducible.
+        verbose : bool, optional
+            Print Nautilus's progress table.
         **kwargs
-            Forwarded to ``dynesty.NestedSampler``.
+            Forwarded to ``nautilus.Sampler`` (e.g. ``n_networks``,
+            ``n_batch``, ``split_threshold``).
 
         Returns
         -------
         InferenceResult
-            With ``log_evidence`` / ``log_evidence_err`` populated and
-            importance ``weights`` attached.
+            Importance-weighted samples (``weights``) with ``log_evidence``.
+            ``extras`` holds the sampler and its diagnostics: ``converged``
+            (False if a cap stopped the run), ``n_like``, ``n_eff``, ``eta``
+            (sampling efficiency), ``log_likelihood`` per sample,
+            ``n_bounds`` and ``wall_time``.
         """
-        import dynesty
+        import time
+        from nautilus import Sampler
 
         if processes is not None and pool is not None:
             raise ValueError("Pass either 'processes' or 'pool', not both")
-
         ndim = self.parameter_set.ndim
+        if ndim < 2:
+            raise ValueError(
+                "NautilusSampler needs at least 2 free parameters; use "
+                "EmceeSampler for a 1-parameter fit"
+            )
+        if checkpoint is not None:
+            checkpoint = str(checkpoint)
+            if not checkpoint.endswith((".h5", ".hdf5")):
+                raise ValueError("checkpoint must end in '.h5' or '.hdf5'")
+
         # Fail fast on setup errors, in this process (see EmceeSampler.run).
         self.likelihood._ensure_setup()
 
-        loglike, ptform = self._log_likelihood, self._prior_transform
         own_pool = None
+        loglike = self._log_likelihood
         if processes is not None and processes > 1:
-            from dynesty.pool import Pool as DynestyPool
-            own_pool = DynestyPool(processes, loglike, ptform)
-            own_pool.__enter__()
-            loglike, ptform = own_pool.loglike, own_pool.prior_transform
-            pool, queue_size = own_pool, processes
-        elif pool is not None and queue_size is None:
-            queue_size = getattr(pool, "_processes", None) or getattr(
-                pool, "size", None
+            from multiprocessing import Pool
+            own_pool = Pool(
+                processes,
+                initializer=_init_pool_worker,
+                initargs=(self.parameter_set, self.likelihood),
             )
+            pool = own_pool
+            loglike = _pool_worker_log_like
 
-        rstate = np.random.default_rng(seed)
+        t0 = time.time()
         finished = False
         try:
-            sampler = dynesty.NestedSampler(
-                loglike,
-                ptform,
-                ndim,
-                nlive=nlive,
-                pool=pool,
-                queue_size=queue_size,
-                rstate=rstate,
-                **kwargs,
+            sampler = Sampler(
+                self.parameter_set.unit_transform, loglike, n_dim=ndim,
+                n_live=n_live, pool=pool, pass_dict=False, seed=seed,
+                filepath=checkpoint, resume=resume, **kwargs,
             )
-            sampler.run_nested(
-                dlogz=dlogz,
-                maxiter=maxiter,
-                maxcall=maxcall,
-                print_progress=print_progress,
+            converged = sampler.run(
+                f_live=f_live, n_eff=n_eff, n_like_max=n_like_max,
+                timeout=timeout, discard_exploration=discard_exploration,
+                verbose=verbose,
             )
             finished = True
         finally:
             if own_pool is not None:
-                own_pool.__exit__(None, None, None)  # terminate + join
+                if finished:
+                    own_pool.close()
+                else:
+                    own_pool.terminate()
+                own_pool.join()
+        wall = time.time() - t0
 
-        res = sampler.results
-        logz = res.logz[-1]
-        logzerr = res.logzerr[-1]
-        # Normalised importance weights.
-        weights = np.exp(res.logwt - logz)
-
-        extras = {"results": res, "sampler": sampler}
+        points, log_w, log_l = sampler.posterior()
+        weights = np.exp(log_w - np.max(log_w))
+        extras = {
+            "converged": bool(converged),
+            "n_like": int(sampler.n_like),
+            "n_eff": float(sampler.n_eff),
+            "eta": float(sampler.eta),
+            "log_likelihood": log_l,
+            "n_bounds": len(sampler.bounds),
+            "wall_time": wall,
+            "sampler": sampler,
+        }
         return InferenceResult(
             names=self.parameter_set.names,
-            samples=res.samples,
+            samples=points,
             parameter_set=self.parameter_set,
             weights=weights,
-            log_evidence=float(logz),
-            log_evidence_err=float(logzerr),
+            log_evidence=float(sampler.log_z),
             extras=extras,
-            backend="dynesty",
+            backend="nautilus",
         )
+
+
+#: Backend used by :func:`sample` when none is named.
+DEFAULT_SAMPLER = "nautilus"
+
+_BACKENDS = {"nautilus": NautilusSampler, "emcee": EmceeSampler}
+
+
+def sample(parameter_set, likelihood, sampler=None, **run_kwargs):
+    """Fit ``likelihood`` with the default (or a named) sampler backend.
+
+    Parameters
+    ----------
+    parameter_set : ParameterSet
+    likelihood : GaussianLikelihood
+    sampler : {"nautilus", "emcee"}, optional
+        Backend; defaults to :data:`DEFAULT_SAMPLER` (``"nautilus"``).
+    **run_kwargs
+        Forwarded to the backend's ``run`` method.
+
+    Returns
+    -------
+    InferenceResult
+    """
+    name = DEFAULT_SAMPLER if sampler is None else sampler
+    try:
+        cls = _BACKENDS[name]
+    except KeyError:
+        raise ValueError(
+            f"Unknown sampler {name!r}; choose from {sorted(_BACKENDS)}"
+        ) from None
+    return cls(parameter_set, likelihood).run(**run_kwargs)
